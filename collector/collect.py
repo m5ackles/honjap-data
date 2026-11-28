@@ -44,6 +44,41 @@ def log(*a):
     print(*a, flush=True)
 
 
+# ---------------- 실행 기록 + 오류코드 ----------------
+# 오류코드 모양: C-단계-원인   예) C-DAILY-HTTP403, C-MONTH-TIMEOUT, C-CROWD-FORMAT
+#   단계: CROWD(혼잡도 파일) MONTH(월별 승하차) PLACES(장소표) DAILY(매일 승하차) RECENT(최근 보정표)
+#   원인: HTTP###(서버가 거절), TIMEOUT(응답 없음), NET(연결 실패), API##(공공데이터포털 결과코드),
+#         NOKEY(키 없음), FORMAT(파일·응답 형식), NODATA(아직 자료 없음), ERR(기타)
+RUN = {"items": [], "critical": False}
+
+
+def classify(e):
+    s = str(e)
+    m = re.search(r"HTTP (?:Error )?(\d{3})", s)
+    if m:
+        return "HTTP" + m.group(1)
+    if "timed out" in s or "timeout" in s.lower():
+        return "TIMEOUT"
+    m = re.search(r"공공데이터포털 오류 (\w+)", s)
+    if m:
+        return "API" + m.group(1)
+    if "[FORMAT]" in s or "JSON이 아닌" in s or "알아보지 못했" in s:
+        return "FORMAT"
+    if "urlopen error" in s or "onnection" in s or "Name or service" in s or "closed" in s or "Remote" in s:
+        return "NET"
+    return "ERR"
+
+
+def rec(step, status, msg, cause=None, critical=False):
+    """status: ok / skip / warn / fail"""
+    code = "C-%s-%s" % (step, cause) if cause else None
+    RUN["items"].append({"step": step, "status": status, "code": code, "msg": str(msg)[:400]})
+    if critical:
+        RUN["critical"] = True
+    if status in ("fail", "warn"):
+        log("!! [%s] %s" % (code or status, msg))
+
+
 # ---------------- 이름 정리 (앱과 똑같은 규칙) ----------------
 LINE_ALIAS = {
     "경부선": "1호선", "경인선": "1호선", "경원선": "1호선", "장항선": "1호선", "일산선": "3호선",
@@ -221,11 +256,13 @@ def build_crowd(meta):
     files = sorted(glob.glob(os.path.join(INPUT, "*.csv")) + glob.glob(os.path.join(INPUT, "*.xlsx")))
     if not files:
         log("① 혼잡도: input 폴더에 파일 없음 — 건너뜀")
+        rec("CROWD", "warn", "collector/input 폴더에 혼잡도 파일이 없어요", "NOFILE")
         return
     path = max(files, key=lambda p: os.path.basename(p))  # 파일 이름의 날짜가 가장 늦은 것
     name = os.path.basename(path)
     if meta.get("crowd", {}).get("file") == name and load("crowd.json"):
         log("① 혼잡도: 바뀐 것 없음 (%s)" % name)
+        rec("CROWD", "ok", "바뀐 것 없음 " + name)
         return
     slots, rows = None, []
     for sheet, tab in read_tables(path):
@@ -242,10 +279,11 @@ def build_crowd(meta):
             continue
         rows += rs
     if not rows:
-        raise RuntimeError("혼잡도 파일 형식을 알아보지 못했어요: " + name)
+        raise RuntimeError("[FORMAT] 혼잡도 파일 형식을 알아보지 못했어요: " + name)
     save("crowd.json", {"file": name, "slots": slots, "rows": rows})
     meta["crowd"] = {"file": name, "rows": len(rows), "v": name}
     log("① 혼잡도: %s → %d줄 (시간칸 %d개)" % (name, len(rows), len(slots)))
+    rec("CROWD", "ok", "%s → %d줄" % (name, len(rows)))
 
 
 # ---------------- ② 월별 승하차 (서울 열린데이터광장) ----------------
@@ -280,8 +318,10 @@ def build_month(meta):
     key = os.environ.get("SEOUL_KEY", "").strip()
     if not key:
         log("② 월별 승하차: SEOUL_KEY 없음 — 건너뜀")
+        rec("MONTH", "fail", "GitHub 비밀 변수 SEOUL_KEY 가 없어요", "NOKEY", critical=True)
         return
     now = datetime.datetime.now(KST).date().replace(day=1)
+    last_err = None
     for back in (1, 2, 3):
         y, m = now.year, now.month - back
         while m <= 0:
@@ -289,6 +329,7 @@ def build_month(meta):
         ym = "%04d%02d" % (y, m)
         if meta.get("month", {}).get("v") == ym and load("month.json"):
             log("② 월별 승하차: 최신 그대로 (%s)" % ym)
+            rec("MONTH", "ok", "최신 그대로 " + ym)
             return
         rows, start, total = [], 1, 1
         try:
@@ -303,6 +344,7 @@ def build_month(meta):
                 start += 1000
         except Exception as e:
             log("② 월별 승하차 %s 실패: %s" % (ym, e))
+            last_err = e
             continue
         agg = {}
         for r in rows:
@@ -320,7 +362,12 @@ def build_month(meta):
         save("month.json", {"month": ym, "days": days, "rows": list(agg.values())})
         meta["month"] = {"v": ym, "stations": len(agg)}
         log("② 월별 승하차: %s → %d곳" % (ym, len(agg)))
+        rec("MONTH", "ok", "%s → %d곳" % (ym, len(agg)))
         return
+    if load("month.json"):   # 새 달 자료가 아직 안 올라온 것 — 예전 자료로 계속
+        rec("MONTH", "warn", "새 달 자료를 못 받아 예전 자료 유지: %s" % last_err, classify(last_err) if last_err else "NODATA")
+    else:
+        rec("MONTH", "fail", "월별 승하차를 하나도 못 받았어요: %s" % last_err, classify(last_err) if last_err else "NODATA", critical=True)
 
 
 # ---------------- ③ 일별 승하차 (공공데이터포털) ----------------
@@ -455,33 +502,42 @@ def build_daily(meta):
     pu = os.environ.get("PSGR_URL", "")
     if not pu or (not os.environ.get("DATA_GO_KR_KEY") and "/psgr" not in pu.split("?")[0][-6:]):
         log("③ 일별 승하차: DATA_GO_KR_KEY / PSGR_URL 없음 — 건너뜀")
+        rec("DAILY", "fail", "GitHub 비밀 변수 PSGR_URL(또는 DATA_GO_KR_KEY)이 없어요", "NOKEY", critical=True)
         return False
     os.makedirs(DAILY, exist_ok=True)
     today = datetime.datetime.now(KST).date()
-    got = 0
+    got, tried, fails = 0, 0, 0
     for back in range(1, 8):  # 최근 7일 중 아직 없는 날
         d = today - datetime.timedelta(days=back)
         ymd = d.strftime("%Y%m%d")
         if os.path.exists(os.path.join(DAILY, ymd + ".json")):
             continue
+        tried += 1
         try:
             items = fetch_day(ymd)
+            s = summarize_day(items)
         except Exception as e:
-            log("③ %s 실패: %s" % (ymd, e))
+            fails += 1
+            rec("DAILY", "fail", "%s: %s" % (ymd, e), classify(e))
             continue
-        s = summarize_day(items)
         if not s:
             log("③ %s 아직 자료 없음" % ymd)
+            rec("DAILY", "warn", "%s 아직 자료 없음" % ymd, "NODATA")
             continue
         save("daily/%s.json" % ymd, {"date": ymd, "type": day_type(d), "st": s})
         got += 1
         log("③ %s → %d곳" % (ymd, len(s)))
+        rec("DAILY", "ok", "%s → %d곳" % (ymd, len(s)))
     for p in glob.glob(os.path.join(DAILY, "*.json")):  # 오래된 것 정리
         try:
             if (today - datetime.datetime.strptime(os.path.basename(p)[:8], "%Y%m%d").date()).days > KEEP_DAYS:
                 os.remove(p)
         except ValueError:
             pass
+    if tried == 0:
+        rec("DAILY", "ok", "받을 날짜 없음 (이미 모두 받음)")
+    if tried and fails == tried:   # 한 날짜도 못 받음 → 빨간 X 로 알림
+        RUN["critical"] = True
     return got > 0 or not load("recent.json")
 
 
@@ -498,7 +554,7 @@ def build_recent(meta):
         same = [d for d in days if d["type"] == dt]
         if not same:
             continue
-        rec = same[:RECENT[dt]]
+        latest = same[:RECENT[dt]]
         keys = set()
         for d in same:
             keys.update(d["st"].keys())
@@ -508,7 +564,7 @@ def build_recent(meta):
                 if not vals:
                     return None
                 return [int(round(sum(v[h] for v in vals) / len(vals))) for h in range(24)]
-            u, r = avg(same), avg(rec)
+            u, r = avg(same), avg(latest)
             if u and r:
                 e = res.setdefault(k, {"u": {}, "r": {}})
                 e["u"][dt], e["r"][dt] = u, r
@@ -517,6 +573,7 @@ def build_recent(meta):
     save("recent.json", out)
     meta["recent"] = {"v": last["date"], "ndays": len(days)}
     log("④ 최근 보정표: 최신 %s, %d일치, %d곳" % (last["date"], len(days), len(res)))
+    rec("RECENT", "ok", "최신 %s, %d일치, %d곳" % (last["date"], len(days), len(res)))
 
 
 # ---------------- ⑤ 실시간 도시데이터 장소 ↔ 지하철역 연결표 (일주일에 한 번) ----------------
@@ -537,11 +594,14 @@ def build_places(meta):
     key = os.environ.get("SEOUL_KEY", "").strip()
     if not key:
         log("⑤ 장소표: SEOUL_KEY 없음 — 건너뜀")
+        rec("PLACES", "fail", "GitHub 비밀 변수 SEOUL_KEY 가 없어요", "NOKEY")
         return
     today = datetime.datetime.now(KST).strftime("%Y%m%d")
+    last_err, nerr = None, 0
     old = meta.get("places", {}).get("v", "")
     if old and load("places.json") and (datetime.datetime.strptime(today, "%Y%m%d") - datetime.datetime.strptime(old, "%Y%m%d")).days < 7:
         log("⑤ 장소표: 최근에 만듦 (%s)" % old)
+        rec("PLACES", "ok", "최근에 만듦 " + old)
         return
     places, st_map, miss = [], {}, 0
     for i in range(1, 200):
@@ -550,6 +610,7 @@ def build_places(meta):
             j = http_json("%s/%s/json/citydata/1/5/%s" % (SEOUL_BASE, urllib.parse.quote(key), cd))
         except Exception as e:
             log("⑤ %s 실패: %s" % (cd, e))
+            last_err, nerr = e, nerr + 1
             miss += 1
             if miss >= 15 and i > 120:
                 break
@@ -575,6 +636,7 @@ def build_places(meta):
             st_map.setdefault(s, []).append(info["nm"])
     if not places:
         log("⑤ 장소표: 받은 장소 없음")
+        rec("PLACES", "warn" if load("places.json") else "fail", "장소를 하나도 못 받았어요: %s" % last_err, classify(last_err) if last_err else "NODATA")
         return
     # 이름이 '…역'인 장소를 먼저 (그 역 바로 앞의 인구라서 더 정확)
     for s, arr in st_map.items():
@@ -582,6 +644,7 @@ def build_places(meta):
     save("places.json", {"v": today, "places": places, "st": st_map})
     meta["places"] = {"v": today, "places": len(places), "stations": len(st_map)}
     log("⑤ 장소표: 장소 %d곳, 역 %d곳 연결" % (len(places), len(st_map)))
+    rec("PLACES", "ok", "장소 %d곳, 역 %d곳" % (len(places), len(st_map)))
 
 
 def sample():
@@ -597,28 +660,43 @@ def sample():
             log(k, v)
 
 
+STEP_CODE = {"build_crowd": "CROWD", "build_month": "MONTH", "build_places": "PLACES"}
+
+
 def main():
     if "--sample" in sys.argv:
         return sample()
     os.makedirs(OUT, exist_ok=True)
     meta = load("meta.json", {}) or {}
-    errors = []
     for step in (build_crowd, build_month, build_places):
         try:
             step(meta)
         except Exception as e:
-            errors.append("%s: %s" % (step.__name__, e))
-            log("!!", errors[-1])
+            rec(STEP_CODE[step.__name__], "fail", e, classify(e), critical=step is not build_places)
     try:
         if build_daily(meta):
             build_recent(meta)
     except Exception as e:
-        errors.append("daily: %s" % e)
-        log("!!", errors[-1])
-    meta["updated"] = datetime.datetime.now(KST).strftime("%Y-%m-%d %H:%M")
-    meta["errors"] = errors
+        rec("RECENT", "fail", e, classify(e), critical=True)
+    now = datetime.datetime.now(KST).strftime("%Y-%m-%d %H:%M")
+    bad = [x for x in RUN["items"] if x["status"] == "fail"]
+    warn = [x for x in RUN["items"] if x["status"] == "warn"]
+    meta["updated"] = now
+    meta["errors"] = ["[%s] %s" % (x["code"], x["msg"]) for x in bad][:30]
+    meta["warnings"] = ["[%s] %s" % (x["code"], x["msg"]) for x in warn][:30]
     save("meta.json", meta)
-    log("완료", meta["updated"], "오류 %d건" % len(errors))
+    # 실행 기록: 최근 30회 (docs/data/log.json)
+    hist = load("log.json", {}) or {}
+    runs = hist.get("runs", [])
+    runs.insert(0, {"time": now, "ok": not RUN["critical"], "fails": len(bad), "warns": len(warn), "items": RUN["items"]})
+    save("log.json", {"runs": runs[:30]})
+    log("────────────────────────────")
+    for x in RUN["items"]:
+        if x["status"] != "ok":
+            log("  %-4s %-20s %s" % (x["status"], x["code"] or "", x["msg"][:150]))
+    log("완료 %s  실패 %d건 · 주의 %d건 %s" % (now, len(bad), len(warn), "→ 중요한 자료 실패 (빨간 X)" if RUN["critical"] else ""))
+    if RUN["critical"]:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
