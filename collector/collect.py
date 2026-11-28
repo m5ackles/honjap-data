@@ -24,6 +24,7 @@ import json
 import os
 import re
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -102,8 +103,18 @@ def to_ord(m):
 # ---------------- 공통 ----------------
 def http_json(url):
     req = urllib.request.Request(url, headers={"User-Agent": "HonjapGongbang-Collector/1.0", "Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=40) as r:
-        raw = r.read().decode("utf-8", "replace")
+    try:
+        with urllib.request.urlopen(req, timeout=40) as r:
+            raw = r.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        body = ""
+        try:
+            body = e.read().decode("utf-8", "replace")
+        except Exception:
+            pass
+        safe = re.sub(r"(serviceKey=)[^&]+", r"\1***", url)
+        safe = re.sub(r"(:8088/)[^/]+", r"\1***", safe)
+        raise RuntimeError("HTTP %d | 주소: %s | 서버 답: %s" % (e.code, safe, re.sub(r"\s+", " ", body)[:300]))
     try:
         return json.loads(raw)
     except ValueError:
@@ -126,22 +137,24 @@ def load(name, default=None):
 
 
 # ---------------- ① 열차 혼잡도 파일 변환 ----------------
-def read_table(path):
+def read_tables(path):
+    """[(시트이름, 행 목록), ...] — CSV는 시트 하나로 취급"""
     if path.lower().endswith(".xlsx"):
         import openpyxl  # GitHub Actions에서 설치됨
-        ws = openpyxl.load_workbook(path, read_only=True, data_only=True).worksheets[0]
-        rows = []
-        for r in ws.iter_rows(values_only=True):
-            rows.append(["" if v is None else v for v in r])
-        return rows
+        wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+        out = []
+        for ws in wb.worksheets:
+            out.append((ws.title, [["" if v is None else v for v in r] for r in ws.iter_rows(values_only=True)]))
+        return out
     raw = open(path, "rb").read()
+    text = raw.decode("cp949", "replace")
     for enc in ("utf-8-sig", "cp949"):
         try:
             text = raw.decode(enc)
             break
         except UnicodeDecodeError:
             continue
-    return list(csv.reader(io.StringIO(text)))
+    return [("", list(csv.reader(io.StringIO(text))))]
 
 
 def time_cell(c):
@@ -150,9 +163,57 @@ def time_cell(c):
     if isinstance(c, float) and 0 <= c < 1:
         return to_ord(round(c * 1440))
     c = str(c).strip()
-    m = re.fullmatch(r"(\d{1,2})\s*(?:시|:)\s*(\d{1,2})\s*분?(?::00)?", c)
+    # 예: '5시30분', '05:30', '05:30~06:00' (앞 시각 사용)
+    m = re.match(r"^(\d{1,2})\s*(?:시|:)\s*(\d{1,2})\s*분?(?::00)?\s*(?:[~\-–]\s*\d{1,2}\s*(?:시|:)\s*\d{1,2}\s*분?)?$", c)
     if m:
         return to_ord((int(m.group(1)) % 24) * 60 + int(m.group(2)))
+    return None
+
+
+def parse_crowd_table(tab, sheet_day):
+    """한 표에서 (slots, rows) 추출. 요일 칸이 없으면 시트 이름(평일/토요일/일요일)을 씀."""
+    for hi in range(min(15, len(tab))):
+        H = [str(x).strip() for x in tab[hi]]
+        slots = [(i, time_cell(tab[hi][i])) for i in range(len(H))]
+        slots = [(i, o) for i, o in slots if o is not None]
+        has_day = any("요일" in c for c in H)
+        if len(slots) < 10 or not (has_day or sheet_day):
+            continue
+
+        def find(f):
+            for i, c in enumerate(H):
+                if f(c):
+                    return i
+            return -1
+        i_day = find(lambda c: "요일" in c)
+        i_line, i_no = find(lambda c: "호선" in c), find(lambda c: "역번호" in c)
+        i_st = find(lambda c: "출발역" in c or c in ("역명", "역"))
+        i_dir = find(lambda c: "상하" in c or "방향" in c)
+        if i_line < 0 or i_st < 0:
+            return None
+        slots.sort(key=lambda x: x[1])
+        rows = []
+        for R in tab[hi + 1:]:
+            if len(R) <= max(i_st, i_line):
+                continue
+            st, line = norm_st(R[i_st]), norm_line(R[i_line])
+            if not st or not line or line == "호선":
+                continue
+            vals = []
+            for i, _ in slots:
+                try:
+                    vals.append(round(float(str(R[i]).replace(",", "").replace("%", "").strip()), 1))
+                except (ValueError, IndexError):
+                    vals.append(None)
+            if all(v is None for v in vals):
+                continue
+            try:
+                no = int(float(R[i_no])) if i_no >= 0 else None
+            except (ValueError, TypeError):
+                no = None
+            day = norm_day(R[i_day]) if i_day >= 0 else sheet_day
+            rows.append([day, line, no, st, norm_dir(R[i_dir]) if i_dir >= 0 else "상선", vals])
+        return [o for _, o in slots], rows
     return None
 
 
@@ -166,48 +227,25 @@ def build_crowd(meta):
     if meta.get("crowd", {}).get("file") == name and load("crowd.json"):
         log("① 혼잡도: 바뀐 것 없음 (%s)" % name)
         return
-    tab = read_table(path)
-    for hi in range(min(15, len(tab))):
-        H = [str(x).strip() for x in tab[hi]]
-        slots = [(i, time_cell(tab[hi][i])) for i in range(len(H))]
-        slots = [(i, o) for i, o in slots if o is not None]
-        if len(slots) >= 10 and any("요일" in c for c in H):
-            def find(f):
-                for i, c in enumerate(H):
-                    if f(c):
-                        return i
-                return -1
-            i_day, i_line, i_no = find(lambda c: "요일" in c), find(lambda c: "호선" in c), find(lambda c: "역번호" in c)
-            i_st = find(lambda c: "출발역" in c or c in ("역명", "역"))
-            i_dir = find(lambda c: "상하" in c or "방향" in c)
-            slots.sort(key=lambda x: x[1])
-            rows = []
-            for R in tab[hi + 1:]:
-                if len(R) <= max(i_st, i_line):
-                    continue
-                st, line = norm_st(R[i_st]), norm_line(R[i_line])
-                if not st or not line or line == "호선":
-                    continue
-                vals = []
-                for i, _ in slots:
-                    try:
-                        vals.append(round(float(str(R[i]).replace(",", "").replace("%", "").strip()), 1))
-                    except (ValueError, IndexError):
-                        vals.append(None)
-                if all(v is None for v in vals):
-                    continue
-                try:
-                    no = int(float(R[i_no])) if i_no >= 0 else None
-                except (ValueError, TypeError):
-                    no = None
-                rows.append([norm_day(R[i_day]), line, no, st, norm_dir(R[i_dir]) if i_dir >= 0 else "상선", vals])
-            if not rows:
-                break
-            save("crowd.json", {"file": name, "slots": [o for _, o in slots], "rows": rows})
-            meta["crowd"] = {"file": name, "rows": len(rows), "v": name}
-            log("① 혼잡도: %s → %d줄" % (name, len(rows)))
-            return
-    raise RuntimeError("혼잡도 파일 형식을 알아보지 못했어요: " + name)
+    slots, rows = None, []
+    for sheet, tab in read_tables(path):
+        sd = sheet.strip()
+        sheet_day = norm_day(sd) if any(k in sd for k in ("평일", "토", "일요", "휴일")) else None
+        r = parse_crowd_table(tab, sheet_day)
+        if not r:
+            continue
+        s2, rs = r
+        if slots is None:
+            slots = s2
+        elif s2 != slots:
+            log("① 혼잡도: 시트 %s 의 시간 칸이 달라 건너뜀" % sheet)
+            continue
+        rows += rs
+    if not rows:
+        raise RuntimeError("혼잡도 파일 형식을 알아보지 못했어요: " + name)
+    save("crowd.json", {"file": name, "slots": slots, "rows": rows})
+    meta["crowd"] = {"file": name, "rows": len(rows), "v": name}
+    log("① 혼잡도: %s → %d줄 (시간칸 %d개)" % (name, len(rows), len(slots)))
 
 
 # ---------------- ② 월별 승하차 (서울 열린데이터광장) ----------------
@@ -356,11 +394,18 @@ def fetch_day(ymd, sample=False):
     base = os.environ.get("PSGR_URL", "").strip()
     if not base:
         raise RuntimeError("PSGR_URL 이 비어 있어요 (공공데이터포털 요청주소)")
-    page, rows, total = 1, [], None
+    page, rows, total, size = 1, [], None, 1000
+    base = base.split("?")[0].rstrip("/")
     while True:
-        url = "%s%sserviceKey=%s&pageNo=%d&numOfRows=1000&dataType=JSON&pasngYmd=%s" % (
-            base, "&" if "?" in base else "?", psgr_key(), page, ymd)
-        j = http_json(url)
+        url = "%s?serviceKey=%s&pageNo=%d&numOfRows=%d&dataType=JSON&pasngYmd=%s" % (
+            base, psgr_key(), page, size, ymd)
+        try:
+            j = http_json(url)
+        except RuntimeError as e:
+            if "HTTP 400" in str(e) and size > 100:   # 한 번에 받는 줄 수 제한일 수 있어 줄여서 다시
+                size = 100
+                continue
+            raise
         check_header(j)
         items, t = find_items(j)
         if total is None:
