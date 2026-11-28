@@ -24,6 +24,7 @@ jobs:
           SEOUL_KEY: ${{ secrets.SEOUL_KEY }}
         run: python collector/collect.py
       - name: 저장
+        if: always()   # 일부가 실패해도 받은 자료와 기록(log.json)은 저장
         run: |
           git config user.name "collector-bot"
           git config user.email "collector-bot@users.noreply.github.com"
