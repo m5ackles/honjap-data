@@ -112,7 +112,7 @@ def http_json(url):
             body = e.read().decode("utf-8", "replace")
         except Exception:
             pass
-        safe = re.sub(r"(serviceKey=)[^&]+", r"\1***", url)
+        safe = re.sub(r"((?:serviceKey|token)=)[^&]+", r"\1***", url)
         safe = re.sub(r"(:8088/)[^/]+", r"\1***", safe)
         raise RuntimeError("HTTP %d | 주소: %s | 서버 답: %s" % (e.code, safe, re.sub(r"\s+", " ", body)[:300]))
     try:
@@ -395,10 +395,15 @@ def fetch_day(ymd, sample=False):
     if not base:
         raise RuntimeError("PSGR_URL 이 비어 있어요 (공공데이터포털 요청주소)")
     page, rows, total, size = 1, [], None, 1000
-    base = base.split("?")[0].rstrip("/")
+    proxy = urllib.parse.urlparse(base).path.rstrip("/").endswith("/psgr") and "apis.data.go.kr" not in base
+    if not proxy:
+        base = base.split("?")[0].rstrip("/")
     while True:
-        url = "%s?serviceKey=%s&pageNo=%d&numOfRows=%d&dataType=JSON&pasngYmd=%s" % (
-            base, psgr_key(), page, size, ymd)
+        if proxy:   # Cloudflare 중계 서버 경유 (PSGR_URL = https://…workers.dev/psgr?token=…)
+            url = "%s%symd=%s&page=%d&rows=%d" % (base, "&" if "?" in base else "?", ymd, page, size)
+        else:
+            url = "%s?serviceKey=%s&pageNo=%d&numOfRows=%d&dataType=JSON&pasngYmd=%s" % (
+                base, psgr_key(), page, size, ymd)
         try:
             j = http_json(url)
         except RuntimeError as e:
@@ -447,7 +452,8 @@ def summarize_day(items):
 
 
 def build_daily(meta):
-    if not os.environ.get("DATA_GO_KR_KEY") or not os.environ.get("PSGR_URL"):
+    pu = os.environ.get("PSGR_URL", "")
+    if not pu or (not os.environ.get("DATA_GO_KR_KEY") and "/psgr" not in pu.split("?")[0][-6:]):
         log("③ 일별 승하차: DATA_GO_KR_KEY / PSGR_URL 없음 — 건너뜀")
         return False
     os.makedirs(DAILY, exist_ok=True)
